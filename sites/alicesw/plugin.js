@@ -1,15 +1,17 @@
 (function () {
 'use strict';
 
-// 爱丽丝书屋（www.alicesw.com）：Next.js App Router 小说站，页面均为服务端渲染。
+// 爱丽丝书屋（www.alicesw.com）：Next.js App Router 小说站，页面均服务端渲染。
 //
-// 列表：/search?q= 关键字搜索、/search?sort=latest 最新、/search?tag= 标签、
+// 列表：/search?q= 关键字搜索、/search?sort=latest 最新、/search?category= 分类、
 //       /rankings?tab=hot&period=day|week|month 热度榜、/rankings?tab=quality 好评榜。
 // 书页：/books/{book_no}，RSC 数据（self.__next_f.push）里带 initialBook（含内部 book_id）
 //       与 initialChapters；首屏目录只渲染前 10 章、RSC 里也只有前 20 章。
 // 目录：站点自身前端用的 /api/v1/books/{book_id}/chapters，一次请求返回全书章节，
-//       这是唯一能拿全目录的入口（失败时回退 RSC + DOM 前 20 章，不影响单章阅读）。
+//       这是唯一能拿全目录的入口（失败时回退 RSC + DOM 的前 20 章，不影响单章阅读）。
 // 正文：/read/{chapter_no} 服务端渲染，段落节点是 article 内的 div[data-indent-line]。
+//
+// type=novel：App 调用 detail() 拿书与章节表，再调 textChapter(id, chapterId) 拿 {title, paragraphs}。
 const BASE = 'https://www.alicesw.com';
 const UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
 const PAGE_SIZE = 30;
@@ -25,6 +27,19 @@ const FEEDS = [
   {key: 'month', label: '月热榜', path: '/rankings?tab=hot&period=month', paged: false},
   {key: 'quality', label: '好评榜', path: '/rankings?tab=quality', paged: false},
 ];
+
+// 分类来自站点 /api/v1/categories，id 稳定；新增分类时这里补一行即可。
+const CATEGORIES = [
+  [17, '校园'], [18, '玄幻'], [19, '乡村'], [20, '都市'], [21, '乱伦'], [22, '武侠'],
+  [23, '系统'], [24, '穿越'], [25, '科幻'], [26, '明星'], [27, '同人'], [28, '奇幻'],
+  [29, '经典'], [30, '耽美'], [2, '堕落'], [3, '纯爱'], [4, '重口'], [5, '反差'],
+  [6, '凌辱'], [7, '百合'], [10, '伪娘'], [11, '媚黑'], [12, 'NTR'], [13, '熟女'],
+  [14, '其他'], [15, '调教'], [16, '言情'],
+];
+
+CATEGORIES.forEach(([id, label]) => {
+  FEEDS.push({key: 'cat' + id, label, path: '/search?category=' + id, paged: true});
+});
 
 const STATUS_TEXT = {serializing: '连载中', finished: '完结', completed: '完结', paused: '停更'};
 
@@ -61,6 +76,19 @@ function pageNumber(value) {
   return Math.max(1, Math.floor(Number(value) || 1));
 }
 
+// App 可能传纯 id，也可能回传整条链接，两种都认
+function bookNoOf(value) {
+  const raw = squash(value);
+  const matched = /\/books\/(\d{1,12})/.exec(raw) || /^(\d{1,12})\/?$/.exec(raw);
+  return matched ? matched[1] : '';
+}
+
+function chapterNoOf(value) {
+  const raw = squash(value);
+  const matched = /\/read\/(\d{1,14})/.exec(raw) || /^(\d{1,14})\/?$/.exec(raw);
+  return matched ? matched[1] : '';
+}
+
 // 卡片上的「作者／分类／字数」在不同版式里有的带 class、有的只有文字标签，统一按标签找。
 function labelled(root, label) {
   if (!root || typeof root.querySelectorAll !== 'function') return '';
@@ -82,18 +110,18 @@ function wordLabel(count) {
   return total + '字';
 }
 
-function remember(key, value) {
-  catalogs.delete(key);
-  catalogs.set(key, value);
-  while (catalogs.size > LIMIT) catalogs.delete(catalogs.keys().next().value);
+function remember(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > LIMIT) map.delete(map.keys().next().value);
   return value;
 }
 
-async function getHtml(app, path) {
+async function getHtml(app, path, timeout) {
   let html;
   try {
     html = await app.http.text(BASE + path, {
-      timeout: 25000,
+      timeout: timeout || 25000,
       headers: {
         'User-Agent': UA,
         Referer: BASE + '/',
@@ -190,32 +218,25 @@ function cardOf(anchor) {
   if (!title) return null;
   const metaNode = box.querySelector('.book-feature__meta, .featured-book__meta, .book-meta');
   const metaText = textOf(metaNode);
-  const author = textOf(box.querySelector('.book-feature__author')) || labelled(metaNode, '作者');
-  const category = textOf(box.querySelector('.book-meta__category')) || labelled(metaNode, '分类');
+  const author = squash(textOf(box.querySelector('.book-feature__author')).replace(/^作者[：:]\s*/, '')) ||
+    labelled(metaNode, '作者');
   const statusHit = /(连载中|已完结|完结|停更)/.exec(metaText);
-  const status = textOf(box.querySelector('.book-meta__status')).replace(/^·\s*/, '') ||
+  const status = squash(textOf(box.querySelector('.book-meta__status')).replace(/^·\s*/, '').split('·')[0]) ||
     (statusHit ? statusHit[1] : '');
   const wordHit = /(\d+(?:\.\d+)?万字|\d+字)/.exec(metaText);
   const words = textOf(box.querySelector('.book-meta__words')).replace(/^·\s*/, '') ||
     (wordHit ? wordHit[1] : '');
-  const subtitle = [author, category, [words, status].filter(Boolean).join(' · ')]
-    .filter(Boolean).join(' · ') || metaText;
-  const names = [];
-  Array.from(box.querySelectorAll('.work-tag, [data-tag="true"]')).forEach(node => {
-    const label = squash(attr(node, 'title')) || textOf(node);
-    if (label && !names.includes(label)) names.push(label);
-  });
   return {
     id,
     title,
-    subtitle,
     cover,
-    coverAspect: 0.71,
-    mediaKind: 'article',
+    coverAspect: 3 / 4,
+    mediaKind: 'novel',
     url: BASE + '/books/' + id,
-    tags: names.length
-      ? [{namespace: 'tag', label: '标签', tags: names.slice(0, 12).map(name => ({name, keyword: name}))}]
-      : [],
+    ...(author ? {author} : {}),
+    ...(author || words || status
+      ? {subtitle: [author, [words, status].filter(Boolean).join(' · ')].filter(Boolean).join(' · ')}
+      : {}),
   };
 }
 
@@ -248,17 +269,6 @@ function hasNextPage(doc, page, paged) {
     .some(node => attr(node, 'href').includes(next));
 }
 
-function chapterRows(book) {
-  const rows = Array.isArray(book && book.initialChapters) ? book.initialChapters : [];
-  const out = [];
-  for (const row of rows) {
-    const id = String((row && (row.chapter_no || row.id)) || '');
-    const title = squash(row && (row.display_title || row.title));
-    if (/^\d+$/.test(id) && title) out.push({id, title});
-  }
-  return out;
-}
-
 function chapterRowsOfDom(doc) {
   const out = [];
   const seen = new Set();
@@ -272,6 +282,17 @@ function chapterRowsOfDom(doc) {
   return out;
 }
 
+function dedupeRows(rows) {
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (!row || seen.has(row.id)) continue;
+    seen.add(row.id);
+    out.push(row);
+  }
+  return out;
+}
+
 // 站点前端自己用的目录接口，一次拿全书；失败时调用方用 RSC/DOM 的前 20 章兜底。
 async function catalogOf(app, internalId, fallback) {
   const numeric = Number(internalId) || 0;
@@ -281,7 +302,7 @@ async function catalogOf(app, internalId, fallback) {
   if (hit && Date.now() - hit.time < TTL) return hit.rows;
   const rows = [];
   const seen = new Set();
-  // 长书可能被服务端截断，按页续取，直到没有新行或凑齐总章数
+  // 长书可能被服务端截断，按页续取，直到没有新行
   for (let page = 1; page <= 30; page++) {
     const data = await getJson(app, '/api/v1/books/' + numeric + '/chapters?page=' + page + '&page_size=' + CATALOG_PAGE_SIZE);
     const list = data && Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : []);
@@ -298,8 +319,7 @@ async function catalogOf(app, internalId, fallback) {
     if (list.length < CATALOG_PAGE_SIZE || !added) break;
   }
   if (!rows.length) return fallback;
-  remember(key, {time: Date.now(), rows});
-  return rows;
+  return remember(catalogs, key, {time: Date.now(), rows}).rows;
 }
 
 function blocksOf(root) {
@@ -346,11 +366,11 @@ function blocksOf(root) {
   return blocks;
 }
 
-async function readChapter(app, chapterNo) {
+async function readChapter(app, chapterNo, timeout) {
   const key = 'chapter:' + chapterNo;
   const hit = chapters.get(key);
   if (hit && Date.now() - hit.time < TTL) return hit.value;
-  const html = await getHtml(app, '/read/' + chapterNo);
+  const html = await getHtml(app, '/read/' + chapterNo, timeout);
   const doc = Park.html.parse(html);
   const article = doc.querySelector('article') || doc.querySelector('[data-indent-line]');
   const blocks = article ? blocksOf(article) : [];
@@ -360,10 +380,7 @@ async function readChapter(app, chapterNo) {
   }
   const title = textOf(doc.querySelector('header h2, h2[data-zh-skip], h2'));
   const value = {title, blocks};
-  chapters.delete(key);
-  chapters.set(key, {time: Date.now(), value});
-  while (chapters.size > LIMIT) chapters.delete(chapters.keys().next().value);
-  return value;
+  return remember(chapters, key, {time: Date.now(), value}).value;
 }
 
 async function bookPage(app, bookNo) {
@@ -376,18 +393,85 @@ async function bookPage(app, bookNo) {
   return {doc, book};
 }
 
+async function loadDetail(app, bookNo) {
+  if (!bookNo) throw Park.error('NOT_FOUND', '作品不存在或已下架');
+  const {doc, book} = await bookPage(app, bookNo);
+  const heading = doc.querySelector('h1[data-zh-skip], h1');
+  const ogTitle = doc.querySelector('meta[property="og:title"]');
+  const ogImage = doc.querySelector('meta[property="og:image"]');
+  const title = squash(book.title) || textOf(heading) || attr(ogTitle, 'content');
+  if (!title) throw Park.error('NOT_FOUND', '作品不存在或已下架');
+
+  const coverNode = doc.querySelector('.book-cover img');
+  const cover = mediaAbs(book.cover_url) ||
+    (coverNode ? mediaAbs(attr(coverNode, 'src')) : '') ||
+    mediaAbs(attr(ogImage, 'content'));
+  const author = squash(book.author_name) || textOf(doc.querySelector('a[href*="scope=author"]'));
+  const summary = squash(book.summary) || textOf(doc.querySelector('p#book-summary'));
+  const status = STATUS_TEXT[String(book.status || '')] || '';
+  const words = wordLabel(book.total_words);
+
+  const tags = [];
+  const addTag = name => {
+    const value = squash(name);
+    if (value && !tags.includes(value)) tags.push(value);
+  };
+  if (Array.isArray(book.tags)) book.tags.forEach(addTag);
+  if (!tags.length) {
+    Array.from(doc.querySelectorAll('a[href^="/search?tag="]'))
+      .forEach(node => addTag(attr(node, 'title') || textOf(node)));
+  }
+
+  const fallback = [];
+  if (Array.isArray(book.initialChapters)) {
+    for (const row of book.initialChapters) {
+      const value = String((row && (row.chapter_no || row.id)) || '');
+      const name = squash(row && (row.display_title || row.title));
+      if (/^\d+$/.test(value) && name) fallback.push({id: value, title: name});
+    }
+  }
+  const domRows = chapterRowsOfDom(doc);
+  const rows = await catalogOf(app, book.id, dedupeRows(fallback.concat(domRows)));
+
+  return {
+    id: bookNo,
+    title,
+    ...(author ? {author} : {}),
+    ...(author ? {authors: [author]} : {}),
+    cover,
+    coverAspect: 3 / 4,
+    url: BASE + '/books/' + bookNo,
+    ...(summary ? {description: summary.slice(0, 600)} : {}),
+    ...(words ? {wordCount: Number(book.total_words) || 0} : {}),
+    ...(status ? {statusText: status} : {}),
+    ...(book.created_at ? {publishedAt: String(book.created_at).slice(0, 10)} : {}),
+    ...(book.updated_at ? {updatedAt: String(book.updated_at).slice(0, 10)} : {}),
+    views: Number(book.views_count) || 0,
+    likes: Number(book.favorites_count) || 0,
+    tags: tags.length
+      ? [{namespace: 'tag', label: '标签', tags: tags.slice(0, 20).map(name => ({name, keyword: name}))}]
+      : [],
+    mediaKind: 'novel',
+    language: 'zh',
+    chapters: rows,
+    ...(rows.length ? {singleChapterId: rows[0].id} : {}),
+  };
+}
+
+
 Park.register({
   key: 'alicesw',
   name: '爱丽丝书屋',
-  version: '0.1.0',
-  minAppVersion: '0.13.3',
+  version: '0.2.0',
+  minAppVersion: '0.15.0',
   apiVersion: 2,
-  type: 'article',
-  category: 'feed',
+  engine: 'novel',
+  type: 'novel',
+  category: 'novel',
   color: '#8E6CEF',
   language: 'zh',
   homepage: BASE,
-  description: '爱丽丝书屋：中文成人小说站，支持推荐/最新/三榜浏览、关键字与标签搜索、全书目录与章节阅读',
+  description: '爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读',
   domains: ['alicesw.com', 'www.alicesw.com'],
   linkPatterns: ['alicesw\\.com/books/(\\d+)'],
   idPattern: '^(\\d{1,12})$',
@@ -432,82 +516,33 @@ Park.register({
   },
 
   async detail(id) {
-    const bookNo = squash(id);
-    if (!/^\d{1,12}$/.test(bookNo)) throw Park.error('NOT_FOUND', '作品不存在或已下架');
-    const {doc, book} = await bookPage(this, bookNo);
-    const heading = doc.querySelector('h1[data-zh-skip], h1');
-    const ogTitle = doc.querySelector('meta[property="og:title"]');
-    const ogImage = doc.querySelector('meta[property="og:image"]');
-    const title = squash(book.title) || textOf(heading) || attr(ogTitle, 'content');
-    if (!title) throw Park.error('NOT_FOUND', '作品不存在或已下架');
+    return loadDetail(this, bookNoOf(id));
+  },
 
-    const coverNode = doc.querySelector('.book-cover img, img[alt="' + title.replace(/"/g, '') + '"]');
-    const cover = mediaAbs(book.cover_url) || (coverNode ? mediaAbs(attr(coverNode, 'src')) : '') || mediaAbs(attr(ogImage, 'content'));
-    const author = squash(book.author_name) || textOf(doc.querySelector('a[href*="scope=author"]'));
-    const category = squash(book.category_name) || textOf(doc.querySelector('a[href^="/search?category="]'));
-    const summary = squash(book.summary) || textOf(doc.querySelector('p#book-summary'));
-    const status = STATUS_TEXT[String(book.status || '')] || '';
-    const words = wordLabel(book.total_words);
-
-    const tags = [];
-    const addTag = name => {
-      const value = squash(name);
-      if (value && !tags.includes(value)) tags.push(value);
-    };
-    if (Array.isArray(book.tags)) book.tags.forEach(addTag);
-    if (!tags.length) {
-      Array.from(doc.querySelectorAll('a[href^="/search?tag="]')).forEach(node => addTag(attr(node, 'title') || textOf(node)));
+  // novel 阅读器走这里：返回纯字符串段落
+  async textChapter(id, chapterId) {
+    const bookNo = bookNoOf(id);
+    let chapterNo = chapterNoOf(chapterId);
+    if (!chapterNo) {
+      if (!bookNo) throw Park.error('NOT_FOUND', '章节为空');
+      const book = await loadDetail(this, bookNo);
+      if (!book.chapters || !book.chapters.length) throw Park.error('NOT_FOUND', '该作品暂无章节');
+      chapterNo = book.chapters[0].id;
     }
-
-    const fallback = chapterRows(book);
-    const domRows = chapterRowsOfDom(doc);
-    if (domRows.length > fallback.length) fallback.push(...domRows);
-    const rows = await catalogOf(this, book.id, dedupeRows(fallback));
-
-    let content = [];
-    if (rows.length) {
-      try {
-        content = (await readChapter(this, rows[0].id)).blocks;
-      } catch (_) {
-        content = [];
-      }
-    }
-
+    const value = await readChapter(this, chapterNo);
+    const paragraphs = value.blocks.filter(block => block.type === 'text').map(block => block.text);
+    if (!paragraphs.length) throw Park.error('PARSE', '正文为空');
     return {
-      id: bookNo,
-      title,
-      subtitle: [author, category, [words, status].filter(Boolean).join(' · ')].filter(Boolean).join(' · '),
-      cover,
-      coverAspect: 0.71,
-      mediaKind: 'article',
-      language: 'zh',
-      description: summary,
-      url: BASE + '/books/' + bookNo,
-      authors: author ? [author] : [],
-      ...(words ? {wordCount: Number(book.total_words) || 0} : {}),
-      ...(book.created_at ? {publishedAt: String(book.created_at).slice(0, 10)} : {}),
-      ...(book.updated_at ? {updatedAt: String(book.updated_at).slice(0, 10)} : {}),
-      views: Number(book.views_count) || 0,
-      likes: Number(book.favorites_count) || 0,
-      tags: tags.length
-        ? [{namespace: 'tag', label: '标签', tags: tags.slice(0, 20).map(name => ({name, keyword: name}))}]
-        : [],
-      chapters: rows,
-      content,
+      title: value.title || chapterNo,
+      paragraphs,
+      blocks: value.blocks,
     };
   },
 
+  // 兼容旧接口：部分阅读器仍会调 chapter()
   async chapter(id, chapterId) {
-    const bookNo = squash(id);
-    let chapterNo = squash(chapterId);
-    if (!chapterNo || chapterNo === '_') {
-      const rows = await this.detail(bookNo).then(book => book.chapters, () => []);
-      if (!rows.length) throw Park.error('NOT_FOUND', '该作品暂无章节');
-      chapterNo = rows[0].id;
-    }
-    if (!/^\d{1,14}$/.test(chapterNo)) throw Park.error('NOT_FOUND', '章节不存在');
-    const value = await readChapter(this, chapterNo);
-    return {blocks: value.blocks, content: value.blocks, pages: [], title: value.title};
+    const value = await this.textChapter(id, chapterId);
+    return {blocks: value.blocks, content: value.blocks, paragraphs: value.paragraphs, pages: [], title: value.title};
   },
 
   async random() {
@@ -525,58 +560,51 @@ Park.register({
 
   i18n: {
     'zh-Hant': {
-      '爱丽丝书屋：中文成人小说站，支持推荐/最新/三榜浏览、关键字与标签搜索、全书目录与章节阅读': '愛麗絲書屋：中文成人小說站，支援推薦／最新／三榜瀏覽、關鍵字與標籤搜尋、全書目錄與章節閱讀',
+      '爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读': '愛麗絲書屋：中文成人小說站，27 個分類＋推薦／最新／三榜瀏覽，支援搜尋、全書目錄與章節閱讀',
       '推荐首页': '推薦首頁', '最新更新': '最新更新', '日热榜': '日熱榜', '周热榜': '週熱榜',
       '月热榜': '月熱榜', '好评榜': '好評榜', '作品不存在或已下架': '作品不存在或已下架',
       '网络连接失败，请稍后重试': '網路連線失敗，請稍後重試', '站点返回内容为空': '網站傳回內容為空',
       '章节内容为空': '章節內容為空', '章节不存在': '章節不存在', '该作品暂无章节': '該作品暫無章節',
+      '章节为空': '章節為空', '正文为空': '正文為空',
       '该章节需要登录或购买后才能阅读': '該章節需要登入或購買後才能閱讀',
       '没有找到可推荐的作品': '沒有找到可推薦的作品', '相关度': '相關度', '排序': '排序',
     },
     'en': {
-      '爱丽丝书屋：中文成人小说站，支持推荐/最新/三榜浏览、关键字与标签搜索、全书目录与章节阅读': 'Alice Library: Chinese adult fiction with feeds, rankings, search, full catalog and chapter reading',
+      '爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读': 'Alice Library: Chinese adult fiction with 27 categories, feeds, rankings, search and full catalog',
       '推荐首页': 'Home', '最新更新': 'Latest', '日热榜': 'Daily', '周热榜': 'Weekly',
       '月热榜': 'Monthly', '好评榜': 'Top rated', '连载中': 'Ongoing', '完结': 'Completed', '停更': 'Paused',
       '作品不存在或已下架': 'This work does not exist or has been removed',
       '网络连接失败，请稍后重试': 'Network error, please try again later',
       '站点返回内容为空': 'The site returned an empty page', '章节内容为空': 'This chapter is empty',
       '章节不存在': 'Chapter not found', '该作品暂无章节': 'This work has no chapters yet',
+      '章节为空': 'Chapter is empty', '正文为空': 'Chapter text is empty',
       '该章节需要登录或购买后才能阅读': 'This chapter requires sign-in or purchase',
       '没有找到可推荐的作品': 'Nothing to recommend right now', '相关度': 'Relevance', '排序': 'Sort',
     },
     'ja': {
-      '爱丽丝书屋：中文成人小说站，支持推荐/最新/三榜浏览、关键字与标签搜索、全书目录与章节阅读': 'アリス書庫：中国語のアダルト小説サイト。ランキング・検索・全目次・章読みに対応',
+      '爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读': 'アリス書庫：中国語のアダルト小説サイト。27 分類・ランキング・検索・全目次・章読みに対応',
       '推荐首页': 'おすすめ', '最新更新': '最新', '日热榜': '日間', '周热榜': '週間',
       '月热榜': '月間', '好评榜': '高評価', '连载中': '連載中', '完结': '完結', '停更': '休載',
       '作品不存在或已下架': '作品が存在しないか削除されました',
       '网络连接失败，请稍后重试': '通信エラーです。しばらくしてからお試しください',
       '站点返回内容为空': 'サイトが空のページを返しました', '章节内容为空': 'この章は空です',
       '章节不存在': '章が存在しません', '该作品暂无章节': 'この作品にはまだ章がありません',
+      '章节为空': '章が空です', '正文为空': '本文が空です',
       '该章节需要登录或购买后才能阅读': 'この章はログインまたは購入が必要です',
       '没有找到可推荐的作品': 'おすすめできる作品がありません', '相关度': '関連度', '排序': '並び替え',
     },
     'ko': {
-      '爱丽丝书屋：中文成人小说站，支持推荐/最新/三榜浏览、关键字与标签搜索、全书目录与章节阅读': '앨리스 서재: 중국어 성인 소설 사이트. 추천, 랭킹, 검색, 전체 목차와 장 읽기 지원',
+      '爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读': '앨리스 서재: 중국어 성인 소설 사이트. 27개 분류, 랭킹, 검색, 전체 목차와 장 읽기 지원',
       '推荐首页': '추천', '最新更新': '최신', '日热榜': '일간', '周热榜': '주간',
       '月热榜': '월간', '好评榜': '호평', '连载中': '연재중', '完结': '완결', '停更': '휴재',
       '作品不存在或已下架': '작품이 없거나 삭제되었습니다',
       '网络连接失败，请稍后重试': '네트워크 오류입니다. 잠시 후 다시 시도해 주세요',
       '站点返回内容为空': '사이트가 빈 페이지를 반환했습니다', '章节内容为空': '이 장은 비어 있습니다',
       '章节不存在': '장이 없습니다', '该作品暂无章节': '이 작품에는 아직 장이 없습니다',
+      '章节为空': '장이 비어 있습니다', '正文为空': '본문이 비어 있습니다',
       '该章节需要登录或购买后才能阅读': '이 장은 로그인 또는 구매가 필요합니다',
       '没有找到可推荐的作品': '추천할 작품이 없습니다', '相关度': '관련도', '排序': '정렬',
     },
   },
 });
-
-function dedupeRows(rows) {
-  const out = [];
-  const seen = new Set();
-  for (const row of rows) {
-    if (!row || seen.has(row.id)) continue;
-    seen.add(row.id);
-    out.push(row);
-  }
-  return out;
-}
 })();
