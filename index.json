@@ -5,13 +5,13 @@
     {
       "key": "alicesw",
       "name": "爱丽丝书屋",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "minAppVersion": "0.15.0",
       "type": "novel",
       "category": "novel",
       "description": "爱丽丝书屋：中文成人小说站，27 个分类 + 推荐/最新/三榜浏览，支持搜索、全书目录与章节阅读",
       "file": "sites/alicesw/plugin.js",
-      "sha256": "1a090bf9bf5bbe48af6deab25a08f34eff11f6dab67aef2e998eb387b74108f9",
+      "sha256": "21e58b405195d77e5003ab4909ef079e7302fbc5da0adc03faf68ff5a4ed8e5d",
       "apiVersion": 2,
       "url": "https://raw.githubusercontent.com/DLLiuF/alicesw-site-plugins/refs/heads/main/sites/alicesw/plugin.js",
       "appDomain": "成人小说"
